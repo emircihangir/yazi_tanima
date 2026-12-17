@@ -3,6 +3,7 @@
   <component name="NewModuleRootManager">
     <content url="file://$MODULE_DIR$">
       <excludeFolder url="file://$MODULE_DIR$/.venv" />
+      <excludeFolder url="file://$MODULE_DIR$/dataset/iam_words" />
     </content>
     <orderEntry type="jdk" jdkName="~/Projects/misc/yazi_tanima/.venv" jdkType="Python SDK" />
     <orderEntry type="sourceFolder" forTests="false" />
