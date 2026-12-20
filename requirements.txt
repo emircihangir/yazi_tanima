@@ -1,0 +1,7 @@
+ipykernel
+matplotlib
+numpy>=1.26,<2
+opencv-python<4.12
+pandas
+tensorflow==2.18.1
+tensorflow-metal==1.2.0; sys_platform == "darwin" and platform_machine == "arm64"
