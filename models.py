@@ -1,29 +1,29 @@
-"""Kelime görsellerinden metin okuyan (OCR) üç TensorFlow modeli.
+"""Three TensorFlow models that read text from word images (OCR).
 
-    build_crnn             : CNN + çift yönlü LSTM
-    build_gated_cnn        : tamamen evrişimli, kapılı (gated) ağ
-    build_cnn_transformer  : artık bağlantılı CNN + Transformer kodlayıcı
+    build_crnn             : CNN + bidirectional LSTM
+    build_gated_cnn        : fully convolutional gated network
+    build_cnn_transformer  : residual CNN + Transformer encoder
 
-Üç modelin de girdi ve çıktısı aynıdır, aynı CTC eğitim koduyla kullanılabilir:
+All three models share the same input and output, so the same CTC training code works for each:
 
-    Girdi : (batch, 64, 256, 1), [0, 1] aralığında gri tonlamalı görsel
-    Çıktı : (batch, 64, num_classes), softmax uygulanmamış logit değerleri
+    Input  : (batch, 64, 256, 1), grayscale image in the range [0, 1]
+    Output : (batch, 64, num_classes), logits without softmax
 
-Çıktıdaki 64 zaman adımı, görselin soldan sağa 4 piksellik dilimleridir.
-0 numaralı sınıf CTC boşluk (blank) sembolüdür; karakterler 1'den başlamalıdır.
+The 64 output time steps are 4-pixel-wide slices of the image, from left to right.
+Class 0 is the CTC blank symbol; characters must start at 1.
 """
 
 import tensorflow as tf
 from tensorflow.keras import layers
 
-INPUT_SHAPE = (64, 256, 1)  # yükseklik, genişlik, kanal
+INPUT_SHAPE = (64, 256, 1)  # height, width, channels
 
-# Eğitim etiketlerindeki 77 farklı karakter (kelime içi boşluk dahil) + CTC blank.
+# 77 distinct characters in the training labels (including the in-word space) + CTC blank.
 NUM_CLASSES = 77 + 1
 
 
 def _conv_bn_relu(x, filters, kernel_size=3, strides=1):
-    # BatchNormalization kendi bias terimini içerdiği için evrişimde bias yok.
+    # No bias in the convolution because BatchNormalization has its own bias term.
     x = layers.Conv2D(
         filters, kernel_size, strides=strides, padding="same", use_bias=False
     )(x)
@@ -45,22 +45,22 @@ def _residual_block(x, filters, strides=(1, 1)):
 
 
 def _to_sequence(x):
-    """(batch, yükseklik, genişlik, kanal) -> (batch, genişlik, yükseklik * kanal)."""
+    """(batch, height, width, channels) -> (batch, width, height * channels)."""
     _, height, width, channels = x.shape
     x = layers.Permute((2, 1, 3))(x)
     return layers.Reshape((width, height * channels))(x)
 
 
 def _ctc_logits(x, num_classes):
-    # float32: mixed precision kullanılsa da CTC kaybı sayısal olarak kararlı kalır.
+    # float32 keeps the CTC loss numerically stable even with mixed precision.
     return layers.Dense(num_classes, dtype="float32", name="logits")(x)
 
 
 def build_crnn(input_shape=INPUT_SHAPE, num_classes=NUM_CLASSES):
-    """CNN görsel özellikleri çıkarır, BiLSTM harfler arası bağlamı modeller."""
+    """The CNN extracts visual features; the BiLSTM models context between letters."""
     inputs = layers.Input(shape=input_shape, name="image")
 
-    # Genişlik yalnızca iki kez yarıya iner; böylece yeterli zaman adımı kalır.
+    # The width is halved only twice, which leaves enough time steps.
     x = inputs
     for filters, pool_size in (
         (32, (2, 2)),
@@ -84,7 +84,7 @@ def build_crnn(input_shape=INPUT_SHAPE, num_classes=NUM_CLASSES):
 
 
 def _gated_conv_block(x, filters, dilation_rate, dropout):
-    """Sigmoid kapının hangi özelliklerin geçeceğini seçtiği artık blok."""
+    """Residual block in which a sigmoid gate selects the features that pass through."""
     shortcut = x
     x = layers.LayerNormalization(epsilon=1e-6)(x)
     features = layers.Conv1D(
@@ -100,7 +100,7 @@ def _gated_conv_block(x, filters, dilation_rate, dropout):
 
 
 def build_gated_cnn(input_shape=INPUT_SHAPE, num_classes=NUM_CLASSES):
-    """Tekrarlayan katman içermez; bağlamı genişletilmiş (dilated) evrişimlerle kurar."""
+    """Has no recurrent layers; builds context with dilated convolutions."""
     inputs = layers.Input(shape=input_shape, name="image")
 
     x = _conv_bn_relu(inputs, 32, kernel_size=5)
@@ -117,7 +117,7 @@ def build_gated_cnn(input_shape=INPUT_SHAPE, num_classes=NUM_CLASSES):
     x = layers.Dense(192)(x)
     x = layers.Dropout(0.2)(x)
 
-    # Altı blok birlikte 29 zaman adımını, yani yaklaşık 116 pikseli görür.
+    # Together the six blocks cover 29 time steps, or about 116 pixels.
     for dilation_rate in (1, 2, 4, 1, 2, 4):
         x = _gated_conv_block(x, 192, dilation_rate, dropout=0.2)
 
@@ -125,9 +125,9 @@ def build_gated_cnn(input_shape=INPUT_SHAPE, num_classes=NUM_CLASSES):
     return tf.keras.Model(inputs, _ctc_logits(x, num_classes), name="gated_cnn")
 
 
-@tf.keras.utils.register_keras_serializable(package="yazi_tanima")
+@tf.keras.utils.register_keras_serializable(package="handwriting_recognition")
 class PositionalEmbedding(layers.Layer):
-    """Her zaman adımına öğrenilen bir konum vektörü ekler."""
+    """Adds a learned position vector to each time step."""
 
     def build(self, input_shape):
         self.embedding = self.add_weight(
@@ -143,7 +143,7 @@ class PositionalEmbedding(layers.Layer):
 
 
 def _transformer_block(x, model_dim, num_heads, ff_dim, dropout):
-    """Normalizasyonu alt katmanlardan önce uygulayan (pre-norm) kodlayıcı bloğu."""
+    """Pre-norm encoder block: normalization is applied before each sublayer."""
     shortcut = x
     x = layers.LayerNormalization(epsilon=1e-6)(x)
     x = layers.MultiHeadAttention(
@@ -162,7 +162,7 @@ def _transformer_block(x, model_dim, num_heads, ff_dim, dropout):
 
 
 def build_cnn_transformer(input_shape=INPUT_SHAPE, num_classes=NUM_CLASSES):
-    """Artık CNN özellikleri çıkarır, öz-dikkat tüm kelimeye aynı anda bakar."""
+    """The residual CNN extracts features; self-attention sees the whole word at once."""
     model_dim = 192
     inputs = layers.Input(shape=input_shape, name="image")
 
